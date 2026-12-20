@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#1c1f24">
+<title>Skylight Shades</title>
+<style>
+  :root {
+    --bg: #f4f2ee; --card: #ffffff; --text: #1c1f24; --muted: #6b6f76;
+    --line: #e2dfd8; --accent: #2f6fd6; --stop: #c8412f; --ok: #2e8b57;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1c1f24; --card: #262a31; --text: #f1efe9; --muted: #9a9ea6;
+      --line: #363b44; --accent: #5b93ef; --stop: #e0614f; --ok: #4cb27a;
+    }
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); }
+  body {
+    font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom));
+    max-width: 480px; margin: 0 auto;
+    -webkit-user-select: none; user-select: none;
+  }
+  header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
+  h1 { font-size: 22px; margin: 0; font-weight: 650; }
+  .status { display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--muted); }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+  .connected .dot { background: var(--ok); }
+  .busy .dot { background: var(--accent); }
+
+  button { font: inherit; border: 0; cursor: pointer; }
+  button:disabled { opacity: .4; cursor: default; }
+
+  #connect {
+    width: 100%; padding: 16px; border-radius: 14px; margin-bottom: 16px;
+    background: var(--accent); color: #fff; font-weight: 600; font-size: 17px;
+  }
+  .connected #connect { background: var(--card); color: var(--text); border: 1px solid var(--line); }
+
+  .shade {
+    background: var(--card); border: 1px solid var(--line); border-radius: 18px;
+    padding: 16px; margin-bottom: 14px;
+  }
+  .shade h2 { font-size: 17px; margin: 0 0 12px; font-weight: 600; }
+  .row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+  .row button {
+    padding: 22px 0; border-radius: 14px; font-size: 17px; font-weight: 600;
+    background: var(--bg); color: var(--text); border: 1px solid var(--line);
+    display: flex; flex-direction: column; align-items: center; gap: 4px;
+  }
+  .row button .icon { font-size: 26px; line-height: 1; }
+  .row button.stop { color: var(--stop); }
+  .row button:active:not(:disabled) { transform: scale(.97); background: var(--line); }
+
+  #allstop {
+    width: 100%; padding: 16px; border-radius: 14px; margin-top: 4px;
+    background: var(--stop); color: #fff; font-weight: 600; font-size: 17px;
+  }
+  #msg { margin-top: 14px; font-size: 14px; color: var(--muted); min-height: 1.4em; text-align: center; }
+  #unsupported {
+    display: none; background: var(--card); border: 1px solid var(--line);
+    border-radius: 14px; padding: 16px; margin-bottom: 16px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Skylight Shades</h1>
+  <div class="status" id="statusWrap"><span class="dot"></span><span id="status">Not connected</span></div>
+</header>
+
+<div id="unsupported">
+  This browser can't use Bluetooth. On iPhone, open this page in the <b>Bluefy</b> browser app.
+</div>
+
+<button id="connect">Connect</button>
+
+<section class="shade">
+  <h2>West shade</h2>
+  <div class="row">
+    <button data-shade="1" data-cmd="5"><span class="icon">▲</span>Up</button>
+    <button data-shade="1" data-cmd="7" class="stop"><span class="icon">■</span>Stop</button>
+    <button data-shade="1" data-cmd="6"><span class="icon">▼</span>Down</button>
+  </div>
+</section>
+
+<section class="shade">
+  <h2>East shade</h2>
+  <div class="row">
+    <button data-shade="2" data-cmd="5"><span class="icon">▲</span>Up</button>
+    <button data-shade="2" data-cmd="7" class="stop"><span class="icon">■</span>Stop</button>
+    <button data-shade="2" data-cmd="6"><span class="icon">▼</span>Down</button>
+  </div>
+</section>
+
+<button id="allstop">Stop both</button>
+<div id="msg"></div>
+
+<script>
+// Bluefruit (Nordic) UART service. The app writes to the RX characteristic.
+const UART_SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const UART_RX      = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+
+// The Arduino's readPacket() drains everything waiting in the module's buffer
+// and restarts at each '!', so two packets that arrive together lose the first.
+// Pause between packets so each one is read in its own pass of loop().
+const PACKET_GAP_MS = 300;
+
+let device = null;
+let rx = null;
+let queue = Promise.resolve();   // serializes writes so taps never overlap
+let userDisconnect = false;
+
+const $ = id => document.getElementById(id);
+const wrap = $('statusWrap');
+const controls = [...document.querySelectorAll('.row button'), $('allstop')];
+
+function setStatus(text, cls) {
+  $('status').textContent = text;
+  document.body.classList.toggle('connected', cls === 'connected');
+  document.body.classList.toggle('busy', cls === 'busy');
+  $('connect').textContent = cls === 'connected' ? 'Disconnect' : 'Connect';
+  controls.forEach(b => b.disabled = cls !== 'connected');
+}
+function say(text) { $('msg').textContent = text; }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// Control Pad button packet, as Bluefruit Connect sends it:
+// '!' 'B' <button digit> '1'(pressed) <checksum = ~sum of the first 4 bytes>
+function buttonPacket(button) {
+  const bytes = [0x21, 0x42, 0x30 + button, 0x31];
+  const sum = bytes.reduce((a, b) => a + b, 0);
+  bytes.push(~sum & 0xff);
+  return new Uint8Array(bytes);
+}
+
+async function writePacket(button) {
+  const data = buttonPacket(button);
+  if (rx.writeValueWithResponse) await rx.writeValueWithResponse(data);
+  else await rx.writeValue(data);
+}
+
+// Select the shade (button 1 = West, 2 = East), then send the command
+// (5 = Up, 6 = Down, 7 = Stop).
+function send(shade, cmd) {
+  queue = queue.then(async () => {
+    if (!rx) return;
+    await writePacket(shade);
+    await sleep(PACKET_GAP_MS);
+    await writePacket(cmd);
+    await sleep(PACKET_GAP_MS);
+  }).catch(err => say('Send failed: ' + err.message));
+  return queue;
+}
+
+async function openUart() {
+  setStatus('Connecting…', 'busy');
+  const server = await device.gatt.connect();
+  const service = await server.getPrimaryService(UART_SERVICE);
+  rx = await service.getCharacteristic(UART_RX);
+  setStatus('Connected', 'connected');
+  say('Connected to ' + (device.name || 'shade controller'));
+}
+
+async function connect() {
+  try {
+    if (!device) {
+      device = await navigator.bluetooth.requestDevice({
+        filters: [{ services: [UART_SERVICE] }, { namePrefix: 'Adafruit' }],
+        optionalServices: [UART_SERVICE]
+      });
+      device.addEventListener('gattserverdisconnected', onDisconnected);
+    }
+    userDisconnect = false;
+    await openUart();
+  } catch (err) {
+    rx = null;
+    setStatus('Not connected');
+    if (err.name !== 'NotFoundError') say('Could not connect: ' + err.message);
+  }
+}
+
+async function onDisconnected() {
+  rx = null;
+  setStatus('Not connected');
+  if (userDisconnect) { say('Disconnected'); return; }
+  say('Connection lost. Reconnecting…');
+  try { await openUart(); }
+  catch { setStatus('Not connected'); say('Connection lost. Tap Connect.'); }
+}
+
+$('connect').addEventListener('click', () => {
+  if (device && device.gatt.connected) {
+    userDisconnect = true;
+    device.gatt.disconnect();
+  } else {
+    connect();
+  }
+});
+
+document.querySelectorAll('.row button').forEach(b => {
+  b.addEventListener('click', () => {
+    const shade = +b.dataset.shade, cmd = +b.dataset.cmd;
+    const name = shade === 1 ? 'West' : 'East';
+    const what = { 5: 'up', 6: 'down', 7: 'stop' }[cmd];
+    say(name + ' shade: ' + what);
+    send(shade, cmd);
+  });
+});
+
+$('allstop').addEventListener('click', () => {
+  say('Stopping both shades');
+  send(1, 7);
+  send(2, 7);
+});
+
+if (!navigator.bluetooth) {
+  $('unsupported').style.display = 'block';
+  $('connect').disabled = true;
+}
+setStatus('Not connected');
+</script>
+</body>
+</html>
