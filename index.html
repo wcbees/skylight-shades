@@ -114,6 +114,8 @@ let device = null;
 let rx = null;
 let queue = Promise.resolve();   // serializes writes so taps never overlap
 let userDisconnect = false;
+let selectedShade = null;        // shade the board has selected; null = unknown
+let lastWriteAt = 0;             // time of the last packet sent
 
 const $ = id => document.getElementById(id);
 const wrap = $('statusWrap');
@@ -127,7 +129,8 @@ function setStatus(text, cls) {
   controls.forEach(b => b.disabled = cls !== 'connected');
 }
 function say(text) { $('msg').textContent = text; }
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Clamp: browsers wrap a huge negative delay into a huge positive one.
+const sleep = ms => new Promise(r => setTimeout(r, Math.max(0, ms)));
 
 // Control Pad button packet, as Bluefruit Connect sends it:
 // '!' 'B' <button digit> '1'(pressed) <checksum = ~sum of the first 4 bytes>
@@ -142,18 +145,28 @@ async function writePacket(button) {
   const data = buttonPacket(button);
   if (rx.writeValueWithResponse) await rx.writeValueWithResponse(data);
   else await rx.writeValue(data);
+  lastWriteAt = Date.now();
 }
 
-// Select the shade (button 1 = West, 2 = East), then send the command
-// (5 = Up, 6 = Down, 7 = Stop).
+// Send the command (5 = Up, 6 = Down, 7 = Stop) to a shade (1 = West, 2 = East).
+// The board remembers the selected shade, so the select packet and its pause
+// are only needed when switching shades. Back-to-back commands may merge on
+// the board, but then the later one wins, which is what the user meant.
+// A select packet must never merge, so it gets the full gap on both sides.
 function send(shade, cmd) {
   queue = queue.then(async () => {
     if (!rx) return;
-    await writePacket(shade);
-    await sleep(PACKET_GAP_MS);
+    if (selectedShade !== shade) {
+      await sleep(PACKET_GAP_MS - (Date.now() - lastWriteAt));
+      await writePacket(shade);
+      selectedShade = shade;
+      await sleep(PACKET_GAP_MS);
+    }
     await writePacket(cmd);
-    await sleep(PACKET_GAP_MS);
-  }).catch(err => say('Send failed: ' + err.message));
+  }).catch(err => {
+    selectedShade = null;        // not sure what the board got; select again next time
+    say('Send failed: ' + err.message);
+  });
   return queue;
 }
 
@@ -162,6 +175,7 @@ async function openUart() {
   const server = await device.gatt.connect();
   const service = await server.getPrimaryService(UART_SERVICE);
   rx = await service.getCharacteristic(UART_RX);
+  selectedShade = null;          // the board may have been reset or used by another app
   setStatus('Connected', 'connected');
   say('Connected to ' + (device.name || 'shade controller'));
 }
@@ -202,8 +216,20 @@ $('connect').addEventListener('click', () => {
   }
 });
 
+// Act the moment a finger touches, like the Bluefruit Control Pad, rather than
+// on 'click', which iOS only fires once the finger lifts. A keyboard press
+// (click with detail 0) still works.
+function onPress(el, action) {
+  el.addEventListener('pointerdown', e => {
+    if (el.disabled || e.button !== 0) return;
+    e.preventDefault();          // no long-press menu or text selection
+    action();
+  });
+  el.addEventListener('click', e => { if (e.detail === 0) action(); });
+}
+
 document.querySelectorAll('.row button').forEach(b => {
-  b.addEventListener('click', () => {
+  onPress(b, () => {
     const shade = +b.dataset.shade, cmd = +b.dataset.cmd;
     const name = shade === 1 ? 'West' : 'East';
     const what = { 5: 'up', 6: 'down', 7: 'stop' }[cmd];
@@ -212,10 +238,12 @@ document.querySelectorAll('.row button').forEach(b => {
   });
 });
 
-$('allstop').addEventListener('click', () => {
+onPress($('allstop'), () => {
   say('Stopping both shades');
-  send(1, 7);
-  send(2, 7);
+  // Stop the selected shade first: it needs no select packet, so it stops at once.
+  const first = selectedShade === 2 ? 2 : 1;
+  send(first, 7);
+  send(3 - first, 7);
 });
 
 if (!navigator.bluetooth) {
